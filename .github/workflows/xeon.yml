@@ -1,0 +1,77 @@
+# Linux CI on the Xeon's gha-public runner (see .github/RUNNERS.md).
+# Pull requests from this repository's own branches run here too. A pull request from a fork runs on
+# ubuntu-latest instead, so nobody else's code reaches the Xeon. macOS and Windows legs stay on GitHub's
+# runners in upstream's workflows until the Xeon's macOS and Windows runners take public jobs.
+name: xeon
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or commit of this repository to check (empty = the dispatched branch)
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: xeon-${{ github.event.pull_request.number || inputs.ref || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  validate:
+    name: validate (xeon linux, Node ${{ matrix.node-version }})
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","xeon","public"]') || 'ubuntu-latest' }}
+    timeout-minutes: 180  # includes waiting in the Xeon's one-job-at-a-time queue; steps keep tight limits
+    if: ${{ !contains(inputs.ref || '', 'pull/') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: [22.19.0, 24, 26]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: npm
+      - name: Provision search binaries (no sudo on the Xeon; pinned release archives)
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/search-bin"; mkdir -p "$bin"; cd "$RUNNER_TEMP"
+          fetch() { curl -fsSL --retry 3 -o "$2" "$1"; echo "$3  $2" | sha256sum -c -; }
+          fetch https://github.com/BurntSushi/ripgrep/releases/download/16.0.0/ripgrep-16.0.0-x86_64-unknown-linux-musl.tar.gz rg.tgz 54268ab4643c00a290a29b0086066d64b3f56236dd805ec64629a86f9bd29fd0
+          fetch https://github.com/sharkdp/fd/releases/download/v10.5.2/fd-v10.5.2-x86_64-unknown-linux-musl.tar.gz fd.tgz 7e2d07fa2b8807642aaec67b7e2972a9fbe4db26fcb340a7372392db42b26694
+          tar -xzf rg.tgz --strip-components=1 -C "$bin" --wildcards '*/rg'
+          tar -xzf fd.tgz --strip-components=1 -C "$bin" --wildcards '*/fd'
+          echo "$bin" >> "$GITHUB_PATH"
+          "$bin/rg" --version | head -1
+          "$bin/fd" --version
+        timeout-minutes: 5
+      - run: npm ci
+        timeout-minutes: 10
+      - name: Check patch whitespace
+        if: github.event_name == 'push'
+        run: |
+          before="${{ github.event.before }}"
+          after="${{ github.sha }}"
+          if [ "$before" = "0000000000000000000000000000000000000000" ]; then
+            git diff --check "$(git hash-object -t tree /dev/null)" "$after"
+          else
+            git diff --check "$before" "$after"
+          fi
+        timeout-minutes: 5
+      - name: Check PR patch whitespace
+        if: github.event_name == 'pull_request'
+        run: git diff --check origin/${{ github.base_ref }}...HEAD
+        timeout-minutes: 5
+      - name: Run validation
+        run: npm run ci
+        timeout-minutes: 20
